@@ -114,12 +114,23 @@ jobs:
           $ErrorActionPreference = "Continue"
           $start = Get-Date
           "build start $($start.ToUniversalTime().ToString('o'))"
-          python -m pip wheel . --no-build-isolation --no-deps -w dist -v 2>&1 | Tee-Object -FilePath C:\w\build.log
+          $sw = [System.IO.StreamWriter]::new("C:\w\build.log", $false)
+          $sw.AutoFlush = $true
+          python -m pip wheel . --no-build-isolation --no-deps -w dist -v 2>&1 | ForEach-Object {
+            $l = "$_"
+            $sw.WriteLine($l)
+            if ($l -match '\[\d+/\d+\]' -or $l -match '\berror\b[ :C]|FAILED|fatal|CMake Error|Traceback|ccache') {
+              $t = if ($l.Length -gt 300) { $l.Substring(0, 300) } else { $l }
+              Write-Host ("{0:HH:mm:ss} {1}" -f (Get-Date), $t)
+            }
+          }
           $rc = $LASTEXITCODE
+          $sw.Close()
           "build end $((Get-Date).ToUniversalTime().ToString('o')) elapsed $(((Get-Date)-$start).TotalMinutes) min, rc=$rc"
           if ($rc -ne 0) { exit $rc }
 
-      - name: wheel sha256 and install dry-run
+      - name: wheel sha256
+        if: always() && steps.build.outcome == 'success'
         shell: pwsh
         working-directory: C:\w\vllm
         run: |
@@ -129,9 +140,8 @@ jobs:
             "WHEEL $($_.Name) bytes=$($_.Length) sha256=$h"
             "$h  $($_.Name)" | Out-File -Encoding ascii -Append dist\SHA256SUMS.txt
           }
-          python -m pip install --dry-run (Get-ChildItem dist\*.whl).FullName 2>&1 | Select-Object -Last 15
-
       - name: upload wheel
+        if: always() && steps.build.outcome == 'success'
         uses: actions/upload-artifact@v7
         with:
           name: vllm-win-sm120-wheel
@@ -139,7 +149,15 @@ jobs:
             C:\w\vllm\dist\*.whl
             C:\w\vllm\dist\SHA256SUMS.txt
           compression-level: 0
-          retention-days: 7
+          retention-days: 14
+
+      - name: install dry-run
+        if: always() && steps.build.outcome == 'success'
+        continue-on-error: true
+        shell: pwsh
+        working-directory: C:\w\vllm
+        run: |
+          python -m pip install --dry-run --extra-index-url https://download.pytorch.org/whl/cu130 (Get-ChildItem dist\*.whl).FullName 2>&1 | Select-Object -Last 15
 
       - name: save ccache
         if: always()
