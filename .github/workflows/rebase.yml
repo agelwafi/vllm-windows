@@ -1,0 +1,68 @@
+name: rebase-windows-onto-v0.35.0
+on:
+  push:
+    branches: [ci-rebase]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  rebase:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: checkout ci files
+        uses: actions/checkout@v4
+        with:
+          path: ci
+          sparse-checkout: ci
+      - name: cherry-pick windows commits onto v0.35.0
+        run: |
+          set -u
+          git config --global user.name "vllm-windows-ci"
+          git config --global user.email "ci@users.noreply.github.com"
+          git init -q w && cd w
+          git remote add up https://github.com/vllm-project/vllm.git
+          git remote add win https://github.com/SystemPanic/vllm-windows.git
+          git fetch -q --no-tags --depth 1 up refs/tags/v0.35.0:refs/tags/v0.35.0
+          git fetch -q --no-tags --depth 5 win 0e8c40d1045a2f6452a28a6998c4df30eae32f6d || git fetch -q --no-tags --depth 5 win vllm-for-windows
+          git checkout -q -b win-v0.35.0 v0.35.0
+          echo "base: $(git rev-parse HEAD)"
+          FAIL=0
+          for c in 00a2922877 fe315ca4f3 0e8c40d104; do
+            full=$(git rev-parse $c)
+            echo "::group::cherry-pick $c $(git log -1 --format=%s $full)"
+            if git cherry-pick -x $full; then
+              echo "clean"
+            else
+              FAIL=1
+              echo "CONFLICTS in $c:"
+              git diff --name-only --diff-filter=U | tee -a ../conflicts.txt
+              for f in $(git diff --name-only --diff-filter=U); do
+                echo "----- $f"
+                git diff -- "$f" | head -400
+              done
+              # apply mechanical resolutions if provided, else keep markers to see later conflicts
+              if [ -x ../ci/ci/resolve.sh ]; then ../ci/ci/resolve.sh "$c" || true; fi
+              git add -A
+              git -c core.editor=true cherry-pick --continue || git commit -q --allow-empty -m "conflicted pick $c"
+            fi
+            echo "::endgroup::"
+          done
+          echo "remaining conflict markers:"
+          git grep -nE '^(<<<<<<<|>>>>>>>) ' -- . ':!*.patch' | head -50 || true
+          if git grep -qE '^(<<<<<<<|>>>>>>>) ' -- . ':!*.patch'; then FAIL=1; else FAIL=0; fi
+          git log --oneline -5
+          mkdir -p ../out
+          git diff --name-status v0.35.0 HEAD > ../out/name-status.txt
+          git diff --binary v0.35.0 HEAD > ../out/delta.patch
+          git diff --name-only --diff-filter=AM v0.35.0 HEAD > ../out/changed.txt
+          tar czf ../out/files.tgz -T ../out/changed.txt
+          git rev-parse HEAD > ../out/head.txt
+          git rev-parse v0.35.0^{commit} > ../out/base.txt
+          wc -l ../out/name-status.txt; sha256sum ../out/*
+          exit $FAIL
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: rebase-out
+          path: out/
