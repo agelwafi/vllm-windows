@@ -1,7 +1,7 @@
-name: rebase-windows-onto-v0.35.0
+name: rebase-windows-onto-main
 on:
   push:
-    branches: [ci-rebase]
+    branches: [ci-rebase-main]
   workflow_dispatch:
 permissions:
   contents: read
@@ -15,7 +15,7 @@ jobs:
         with:
           path: ci
           sparse-checkout: ci
-      - name: 3-way apply windows delta (62d4bc3c..0e8c40d1) onto v0.35.0
+      - name: 3-way apply windows delta (62d4bc3c..0e8c40d1) onto vllm main 8fd55d77
         run: |
           set -u
           git config --global user.name "vllm-windows-ci"
@@ -23,12 +23,13 @@ jobs:
           git init -q w && cd w
           git remote add up https://github.com/vllm-project/vllm.git
           git remote add win https://github.com/SystemPanic/vllm-windows.git
-          git fetch -q --no-tags --depth 1 up refs/tags/v0.35.0:refs/tags/v0.35.0
+          BASE=8fd55d77fceec38d4d3367dbfca98f33733f88fc
+          git fetch -q --no-tags --depth 1 up $BASE
           git fetch -q --no-tags --depth 5 win 0e8c40d1045a2f6452a28a6998c4df30eae32f6d
           WB=$(git rev-parse 0e8c40d1045a2f6452a28a6998c4df30eae32f6d~3)
           WH=0e8c40d1045a2f6452a28a6998c4df30eae32f6d
           echo "windows base $WB head $WH"
-          git checkout -q -b win-v0.35.0 v0.35.0
+          git checkout -q -b win-main $BASE
           mkdir -p ../out/conflicts
           git diff --binary $WB $WH > ../out/windows-delta.patch
           git diff --stat $WB $WH | tail -3
@@ -36,7 +37,7 @@ jobs:
           for f in $(git diff --name-only --diff-filter=M $WB $WH); do
             [ -e "$f" ] || EXCL="$EXCL --exclude=$f"
           done
-          echo "excluded (missing in v0.35.0): $EXCL"
+          echo "excluded (missing in base): $EXCL"
           git apply -3 --index $EXCL ../out/windows-delta.patch 2>&1 | tee ../out/apply.log
           echo "apply exit: ${PIPESTATUS[0]}"
           git status --short | head -150
@@ -47,36 +48,36 @@ jobs:
             git show :3:"$f" > "../out/conflicts/$f.theirs" 2>/dev/null || true
             cp "$f" "../out/conflicts/$f.merged" 2>/dev/null || true
           done
-          # files the patch touched but are missing in v0.35.0 (moved/deleted upstream)
+          # files the patch touched but are missing in base (moved/deleted upstream)
           for f in $(git diff --name-only --diff-filter=M $WB $WH); do
             if [ ! -e "$f" ]; then
-              echo "MISSING-IN-v0.35.0: $f"
+              echo "MISSING-IN-BASE: $f"
               mkdir -p "../out/conflicts/$(dirname $f)"
               git show $WB:"$f" > "../out/conflicts/$f.base"
               git show $WH:"$f" > "../out/conflicts/$f.theirs"
             fi
           done
-          if [ -d ../ci/ci/resolved ]; then
+          if [ -d ../ci/ci/resolved-main ]; then
             echo "overlaying resolved files:"
-            (cd ../ci/ci/resolved && find . -type f | sed 's#^\./##') | while read -r f; do
-              mkdir -p "$(dirname "$f")"; cp "../ci/ci/resolved/$f" "$f"; echo "  $f"
+            (cd ../ci/ci/resolved-main && find . -type f | sed 's#^\./##') | while read -r f; do
+              mkdir -p "$(dirname "$f")"; cp "../ci/ci/resolved-main/$f" "$f"; echo "  $f"
             done
           fi
-          if [ -f ../ci/ci/delete.txt ]; then
-            while read -r f; do [ -n "$f" ] && git rm -q --cached --ignore-unmatch "$f" && rm -f "$f" && echo "deleted $f"; done < ../ci/ci/delete.txt
+          if [ -f ../ci/ci/delete-main.txt ]; then
+            while read -r f; do [ -n "$f" ] && git rm -q --cached --ignore-unmatch "$f" && rm -f "$f" && echo "deleted $f"; done < ../ci/ci/delete-main.txt
           fi
           git add -A
           echo "remaining conflict markers:"
           FAIL=0
           if git grep -nE '^(<<<<<<<|>>>>>>>)( |$)' -- . ':!*.patch'; then FAIL=1; fi
-          git commit -q -m "vLLM for Windows: port SystemPanic/vllm-windows v0.33.0/v0.34.0 Windows changes onto v0.35.0" -m "Windows delta = SystemPanic/vllm-windows $WB..$WH (3 commits: 00a29228, fe315ca4, 0e8c40d1), applied 3-way onto vllm-project/vllm v0.35.0 (4cc0dd4c)."
-          git diff --name-status v0.35.0 HEAD > ../out/name-status.txt
-          git diff --name-only --diff-filter=d v0.35.0 HEAD > ../out/changed.txt
-          git diff --name-only --diff-filter=D v0.35.0 HEAD > ../out/deleted.txt
+          git commit -q -m "vLLM for Windows: port SystemPanic/vllm-windows v0.33.0/v0.34.0 Windows changes onto vllm main 8fd55d77" -m "Windows delta = SystemPanic/vllm-windows $WB..$WH (3 commits: 00a29228, fe315ca4, 0e8c40d1), applied 3-way onto vllm-project/vllm v0.35.0 (4cc0dd4c)."
+          git diff --name-status $BASE HEAD > ../out/name-status.txt
+          git diff --name-only --diff-filter=d $BASE HEAD > ../out/changed.txt
+          git diff --name-only --diff-filter=D $BASE HEAD > ../out/deleted.txt
           tar czf ../out/files.tgz -T ../out/changed.txt
-          git diff v0.35.0 HEAD > ../out/final.patch
+          git diff $BASE HEAD > ../out/final.patch
           git rev-parse HEAD^{tree} > ../out/tree.txt
-          git rev-parse v0.35.0^{commit} > ../out/base.txt
+          git rev-parse $BASE^{commit} > ../out/base.txt
           wc -l ../out/name-status.txt ../out/deleted.txt; cat ../out/tree.txt
           exit $FAIL
       - uses: actions/upload-artifact@v4
