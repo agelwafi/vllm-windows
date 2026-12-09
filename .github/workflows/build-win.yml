@@ -1,0 +1,158 @@
+name: build-win-sm120
+on:
+  push:
+    branches: [win-v0.35.0]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 360
+    env:
+      VLLM_TARGET_DEVICE: cuda
+      TORCH_CUDA_ARCH_LIST: "12.0"
+      MAX_JOBS: "4"
+      NVCC_THREADS: "1"
+      VLLM_VERSION_OVERRIDE: "0.35.0+cu130"
+      DISTUTILS_USE_SDK: "1"
+      MSSdk: "1"
+      CCACHE_DIR: C:\ccache
+      CCACHE_MAXSIZE: 6G
+      CCACHE_BASEDIR: C:\w
+      PIP_DISABLE_PIP_VERSION_CHECK: "1"
+    steps:
+      - name: clock start
+        shell: pwsh
+        run: |
+          "T0=$((Get-Date).ToUniversalTime().ToString('o'))" | Tee-Object -FilePath $env:GITHUB_ENV -Append
+          Get-PSDrive -PSProvider FileSystem | Format-Table Name,Used,Free
+          Get-CimInstance Win32_ComputerSystem | Select-Object NumberOfLogicalProcessors,TotalPhysicalMemory
+
+      - name: enable long paths
+        shell: pwsh
+        run: |
+          New-ItemProperty -Path HKLM:\SYSTEM\CurrentControlSet\Control\FileSystem -Name LongPathsEnabled -Value 1 -PropertyType DWORD -Force
+          git config --system core.longpaths true
+
+      - name: fetch source into C:\w (short path, big disk)
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force C:\w\vllm | Out-Null
+          Set-Location C:\w\vllm
+          git init -q .
+          git remote add origin "https://github.com/${{ github.repository }}.git"
+          git fetch -q --depth 1 origin ${{ github.sha }}
+          git checkout -q FETCH_HEAD
+          git log -1 --oneline
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: enlarge pagefile
+        continue-on-error: true
+        uses: al-cheb/configure-pagefile-action@v1.5
+        with:
+          minimum-size: 16GB
+          maximum-size: 32GB
+          disk-root: "C:"
+
+      - name: install CUDA 13.0.2
+        uses: Jimver/cuda-toolkit@v0.2.36
+        with:
+          cuda: "13.0.2"
+          method: network
+
+      - name: patch cuda.h (CUDA 13.0-13.2 MSVC alignas bug)
+        shell: pwsh
+        working-directory: C:\w\vllm
+        run: |
+          Write-Host "CUDA_PATH=$env:CUDA_PATH"
+          & "$env:CUDA_PATH\bin\nvcc.exe" -V
+          python fix_cuda_13_align.py
+          Select-String -Path "$env:CUDA_PATH\include\cuda.h" -Pattern "TENSOR_MAP_ALIGN" | Select-Object -First 3
+
+      - uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: install ccache
+        shell: pwsh
+        run: |
+          choco install ccache -y --no-progress
+          ccache --version
+
+      - name: restore ccache
+        uses: actions/cache/restore@v6
+        with:
+          path: C:\ccache
+          key: ccache-sm120-${{ github.run_id }}
+          restore-keys: |
+            ccache-sm120-
+
+      - name: install torch + build requirements
+        shell: pwsh
+        working-directory: C:\w\vllm
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install "torch==2.14.0+cu130" --index-url https://download.pytorch.org/whl/cu130
+          python -m pip install -r requirements/build/cuda.txt --extra-index-url https://download.pytorch.org/whl/cu130
+          python -c "import torch;print(torch.__version__, torch.version.cuda)"
+          python -m pip freeze | Select-String -Pattern "torch|setuptools|cmake|ninja"
+          rustc --version
+          cargo --version
+          cmake --version
+          ninja --version
+
+      - name: build wheel
+        id: build
+        timeout-minutes: 325
+        shell: pwsh
+        working-directory: C:\w\vllm
+        run: |
+          $ErrorActionPreference = "Continue"
+          $start = Get-Date
+          "build start $($start.ToUniversalTime().ToString('o'))"
+          python -m pip wheel . --no-build-isolation --no-deps -w dist -v 2>&1 | Tee-Object -FilePath C:\w\build.log
+          $rc = $LASTEXITCODE
+          "build end $((Get-Date).ToUniversalTime().ToString('o')) elapsed $(((Get-Date)-$start).TotalMinutes) min, rc=$rc"
+          if ($rc -ne 0) { exit $rc }
+
+      - name: wheel sha256 and install dry-run
+        shell: pwsh
+        working-directory: C:\w\vllm
+        run: |
+          Get-ChildItem dist | Format-Table Name,Length
+          Get-ChildItem dist\*.whl | ForEach-Object {
+            $h = (Get-FileHash -Algorithm SHA256 $_.FullName).Hash.ToLower()
+            "WHEEL $($_.Name) bytes=$($_.Length) sha256=$h"
+            "$h  $($_.Name)" | Out-File -Encoding ascii -Append dist\SHA256SUMS.txt
+          }
+          python -m pip install --dry-run (Get-ChildItem dist\*.whl).FullName 2>&1 | Select-Object -Last 15
+
+      - name: upload wheel
+        uses: actions/upload-artifact@v7
+        with:
+          name: vllm-win-sm120-wheel
+          path: |
+            C:\w\vllm\dist\*.whl
+            C:\w\vllm\dist\SHA256SUMS.txt
+          compression-level: 0
+          retention-days: 7
+
+      - name: save ccache
+        if: always()
+        uses: actions/cache/save@v6
+        with:
+          path: C:\ccache
+          key: ccache-sm120-${{ github.run_id }}
+
+      - name: upload build log
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: build-log
+          path: C:\w\build.log
+          if-no-files-found: ignore
+          retention-days: 7
