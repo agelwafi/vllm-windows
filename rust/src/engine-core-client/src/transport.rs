@@ -187,6 +187,7 @@ pub async fn connect_handshake(
     local_input_address: Option<&str>,
     local_output_address: Option<&str>,
     enable_inproc_coordinator: bool,
+    assign_kv_event_addresses: bool,
     ready_timeout: Duration,
 ) -> Result<ConnectedTransport> {
     if engine_count == 0 {
@@ -282,6 +283,8 @@ pub async fn connect_handshake(
                     &engine_id,
                     &input_address,
                     &output_address,
+                    assign_kv_event_addresses
+                        .then(|| kv_event_address(local_input_address, engines.len())),
                     coordinator.as_ref(),
                     &parallel_config,
                 )
@@ -659,6 +662,16 @@ fn check_parallel_config_hash(
     Ok(())
 }
 
+/// Private KV event address for the `index`-th engine to bind: next to the
+/// local IPC input socket when the engines share this node, and on the
+/// engine's own node otherwise, which it reports back once bound.
+fn kv_event_address(local_input_address: Option<&str>, index: usize) -> String {
+    match local_input_address.filter(|address| address.starts_with("ipc://")) {
+        Some(input) => format!("{input}-kv{index}"),
+        None => "tcp://*:0".to_string(),
+    }
+}
+
 /// Send an INIT message to the engine with the local socket addresses for the
 /// engine to connect to, using the handshake socket.
 async fn send_init_message(
@@ -666,6 +679,7 @@ async fn send_init_message(
     engine_id: &EngineId,
     input_address: &str,
     output_address: &str,
+    kv_events: Option<String>,
     coordinator: Option<&CoordinatorBootstrap>,
     parallel_config: &HandshakeParallelConfig,
 ) -> Result<()> {
@@ -676,6 +690,7 @@ async fn send_init_message(
             coordinator_input: coordinator.map(|c| c.input_address.clone()),
             coordinator_output: coordinator.map(|c| c.output_address.clone()),
             frontend_stats_publish_address: coordinator.map(|c| c.frontend_publish_address.clone()),
+            kv_events,
         },
         parallel_config: parallel_config.clone(),
     };
@@ -882,6 +897,8 @@ pub async fn run_input_watch_loop(
 mod tests {
     #[cfg(unix)]
     use std::os::fd::IntoRawFd;
+    #[cfg(windows)]
+    use std::os::windows::io::IntoRawSocket;
     use std::time::Duration;
 
     use futures::StreamExt as _;
@@ -889,12 +906,20 @@ mod tests {
     use tokio::time::timeout;
     use zeromq::prelude::{Socket, SocketSend};
     use zeromq::{PushSocket, RouterSocket, SocketEvent, ZmqMessage};
-    #[cfg(windows)]
-    use std::os::windows::io::IntoRawSocket;
 
-    use super::{ENGINE_CORE_DEAD_SENTINEL, adopt_listener, bind_local_sockets, run_output_loop};
+    use super::{
+        ENGINE_CORE_DEAD_SENTINEL, RawListener, adopt_listener, bind_local_sockets,
+        run_output_loop,
+    };
     use crate::Error;
     use crate::test_utils::{reset_zmtp_stream, zmtp_handshake};
+
+    fn into_raw_listener(listener: std::net::TcpListener) -> RawListener {
+        #[cfg(unix)]
+        return listener.into_raw_fd();
+        #[cfg(windows)]
+        return i32::try_from(listener.into_raw_socket()).expect("socket handle fits in 32 bits");
+    }
 
     async fn next_disconnection(events: &mut super::SocketEventReceiver) {
         timeout(Duration::from_secs(5), async {
@@ -927,15 +952,6 @@ mod tests {
         let error = timeout(Duration::from_secs(5), rx.recv()).await.unwrap().unwrap().unwrap_err();
         assert!(matches!(error, Error::EngineCoreDead), "{error:?}");
         output_task.await.unwrap();
-    }
-
-    use super::RawListener;
-
-    fn into_raw_listener(listener: std::net::TcpListener) -> RawListener {
-        #[cfg(unix)]
-        return listener.into_raw_fd();
-        #[cfg(windows)]
-        return i32::try_from(listener.into_raw_socket()).expect("socket handle fits in 32 bits");
     }
 
     #[tokio::test]

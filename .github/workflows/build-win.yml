@@ -1,7 +1,7 @@
 name: build-win-sm120
 on:
   push:
-    branches: [win-v0.35.0]
+    branches: [win-main]
   workflow_dispatch:
 permissions:
   contents: read
@@ -14,11 +14,12 @@ jobs:
       TORCH_CUDA_ARCH_LIST: "12.0"
       MAX_JOBS: "4"
       NVCC_THREADS: "1"
-      VLLM_VERSION_OVERRIDE: "0.35.0+cu130"
+      VLLM_VERSION_OVERRIDE: "0.35.0+cu130.main8fd55d77"
       DISTUTILS_USE_SDK: "1"
       MSSdk: "1"
       CCACHE_DIR: C:\ccache
       CCACHE_MAXSIZE: 6G
+      CCACHE_COMPRESS: "true"
       CCACHE_BASEDIR: C:\w
       PIP_DISABLE_PIP_VERSION_CHECK: "1"
     steps:
